@@ -739,18 +739,28 @@ func runRefresh(args []string) {
 	var oldExp int64
 	hasLTP0 := false
 	for _, c := range cfg.Cookies {
-		if c.Name == "acf_jwt_token" {
+		if c.Name == "acf_jwt_token" && c.Domain == "www.douyu.com" {
 			if p, err := parseJWT(c.Value); err == nil {
 				oldExp = p.Exp
-				fmt.Printf("  • 当前 acf_jwt_token 签发 iat: %s, 到期 exp: %s (剩余: %.2f 小时)\n",
+				fmt.Printf("  • 当前主站 acf_jwt_token 签发 iat: %s, 到期 exp: %s (剩余: %.2f 小时)\n",
 					time.Unix(p.Iat, 0).Format("2006-01-02 15:04:05"),
 					time.Unix(p.Exp, 0).Format("2006-01-02 15:04:05"),
 					time.Until(time.Unix(p.Exp, 0)).Hours())
 			}
+			break
 		}
 		if strings.EqualFold(c.Name, "LTP0") {
 			hasLTP0 = true
 			fmt.Printf("  • 找到 LTP0 长效凭证 (Domain: %s, 前缀: %s...)\n", c.Domain, c.Value[:min(8, len(c.Value))])
+		}
+	}
+	if !hasLTP0 {
+		for _, c := range cfg.Cookies {
+			if strings.EqualFold(c.Name, "LTP0") {
+				hasLTP0 = true
+				fmt.Printf("  • 找到 LTP0 长效凭证 (Domain: %s, 前缀: %s...)\n", c.Domain, c.Value[:min(8, len(c.Value))])
+				break
+			}
 		}
 	}
 
@@ -786,7 +796,7 @@ func runRefresh(args []string) {
 		fmt.Println("🎉 换票成功！服务端响应了 error: 0 并下发了最新凭证！")
 		fmt.Println("[刷新后凭证状态]:")
 		for _, c := range cfg.Cookies {
-			if c.Name == "acf_jwt_token" {
+			if c.Name == "acf_jwt_token" && c.Domain == "www.douyu.com" {
 				if p, err := parseJWT(c.Value); err == nil {
 					fmt.Printf("  • 新签发 acf_jwt_token iat: %s, 到期 exp: %s (剩余: %.2f 小时)\n",
 						time.Unix(p.Iat, 0).Format("2006-01-02 15:04:05"),

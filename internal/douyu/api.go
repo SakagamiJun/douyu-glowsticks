@@ -123,8 +123,6 @@ func (c *Client) SafeAuthRefresh() (bool, error) {
 		return false, fmt.Errorf("safeAuth 虽返回成功但响应头中未下发任何 Set-Cookie")
 	}
 
-	// 注意：c.Do() 的响应拦截器已自动完成 Cookie 合并与回调，
-	// 此处仅需确认下发的凭据中包含核心字段即可。
 	hasCoreAuth := false
 	for _, rc := range respCookies {
 		if rc.Name == "acf_uid" || rc.Name == "acf_auth" || rc.Name == "acf_stk" {
@@ -134,6 +132,17 @@ func (c *Client) SafeAuthRefresh() (bool, error) {
 	}
 	if !hasCoreAuth {
 		return false, fmt.Errorf("safeAuth 响应的 Set-Cookie 中未包含核心鉴权字段 (acf_uid/acf_auth/acf_stk)")
+	}
+
+	// 核心修复：safeAuth 请求发往 passport.douyu.com，但服务端下发的大部分票据（acf_auth, acf_jwt_token, acf_stk）
+	// 未显式指定 Domain，默认归入 passport 域。而在斗鱼前端架构中，这些票据必须同步作用于主站 www.douyu.com。
+	// 此处显式将换得的凭据以 www.douyu.com 为目标域合并覆盖，保证主站鉴权立即生效。
+	merged, changed := MergeHttpCookies(c.cookies, respCookies, "www.douyu.com")
+	if changed {
+		c.UpdateCookies(merged)
+		if c.onCookieUpdate != nil {
+			c.onCookieUpdate(merged)
+		}
 	}
 
 	slog.Info("★ 通过 LTP0 成功完成 safeAuth 静默换票！已换取全新业务凭证。")
