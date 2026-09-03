@@ -104,3 +104,38 @@ func hasCookie(cookies []config.Cookie, name string, value string, domain string
 	}
 	return false
 }
+
+func TestIsAuthRefreshedOnlyWhenAuthExpExtends(t *testing.T) {
+	// 构造测试用的 JWT (exp = 1000)
+	token1 := "eyJhbGciOiJtZDUifQ.eyJleHAiOjEwMDAsImlhdCI6OTAwfQ.sig"
+	// 构造测试用的 JWT (exp = 2000, 后移 1000s)
+	token2 := "eyJhbGciOiJtZDUifQ.eyJleHAiOjIwMDAsImlhdCI6OTAwfQ.sig"
+
+	oldCookies := []config.Cookie{
+		{Name: "acf_jwt_token", Value: token1},
+		{Name: "Hm_lpvt_123", Value: "100"},
+	}
+
+	// 场景 1: 仅有百度统计打点改变，核心 Token 未动
+	analyticsOnlyCookies := []config.Cookie{
+		{Name: "acf_jwt_token", Value: token1},
+		{Name: "Hm_lpvt_123", Value: "200"},
+	}
+	refreshed, detail := IsAuthRefreshed(oldCookies, analyticsOnlyCookies)
+	if refreshed {
+		t.Fatalf("IsAuthRefreshed() = true, detail = %s; 绝不应将统计打点视为续期！", detail)
+	}
+
+	// 场景 2: 核心 JWT 的 exp 真实后移
+	trulyRefreshedCookies := []config.Cookie{
+		{Name: "acf_jwt_token", Value: token2},
+		{Name: "Hm_lpvt_123", Value: "200"},
+	}
+	refreshed, detail = IsAuthRefreshed(oldCookies, trulyRefreshedCookies)
+	if !refreshed {
+		t.Fatal("IsAuthRefreshed() = false, 真实后移后应当判定为续期成功！")
+	}
+	if !strings.Contains(detail, "已后移") {
+		t.Fatalf("IsAuthRefreshed() detail = %q, want detail containing '已后移'", detail)
+	}
+}

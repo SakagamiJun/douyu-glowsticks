@@ -1,16 +1,17 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"net"
 	"os"
-	"strings"
 
 	"time"
 
 	"github.com/SakagamiJun/douyu-glowsticks/internal/config"
 	"github.com/SakagamiJun/douyu-glowsticks/internal/douyu"
+	"github.com/SakagamiJun/douyu-glowsticks/internal/notify"
 )
 
 var Version = "dev"
@@ -38,12 +39,39 @@ func main() {
 		if err := cfg.Save("config.json"); err != nil {
 			slog.Error("自动保存新 Cookie 失败", "error", err)
 		} else {
-			slog.Info("自动保存新 Cookie 成功！")
+			slog.Debug("自动保存新 Cookie 成功")
 		}
 	})
 	if err != nil {
 		slog.Error("初始化斗鱼客户端失败", "error", err)
 		os.Exit(1)
+	}
+
+	// 检查当前凭证生命周期与到期时间
+	ttl, expireAt, err := douyu.GetTokenTTL(cfg.Cookies)
+	needsRefresh := false
+	if err == nil {
+		hours := ttl.Hours()
+		slog.Info("当前登录凭证生命周期", "remaining_hours", fmt.Sprintf("%.1f小时", hours), "expire_at", expireAt.Format("2006-01-02 15:04:05"))
+		// 若剩余寿命 < 24 小时，主动通过 LTP0 通道发起静默换票
+		if hours < 24 {
+			slog.Info("登录凭证即将于 24 小时内到期或已到期，尝试通过 LTP0 safeAuth 通道静默换票...")
+			needsRefresh = true
+		}
+	} else {
+		// 未找到有效 JWT 凭证，尝试通过 safeAuth 换取
+		needsRefresh = true
+	}
+
+	if needsRefresh {
+		if ok, refErr := client.SafeAuthRefresh(); ok {
+			slog.Info("🎉 LTP0 safeAuth 静默换票成功，核心凭据已刷新！")
+			if newTTL, newExp, newErr := douyu.GetTokenTTL(cfg.Cookies); newErr == nil {
+				slog.Info("刷新后凭证生命周期", "remaining_hours", fmt.Sprintf("%.1f小时", newTTL.Hours()), "expire_at", newExp.Format("2006-01-02 15:04:05"))
+			}
+		} else {
+			slog.Debug("主动换票跳过或未完成", "reason", refErr)
+		}
 	}
 
 	slog.Info("------登录检查开始------")
@@ -68,6 +96,23 @@ func main() {
 	}
 
 	if !isLogin {
+		// 挽救机制：使用 LTP0 尝试最后一次紧急静默换票
+		slog.Info("登录检查未通过，尝试使用 LTP0 发起紧急静默续签...")
+		if ok, refErr := client.SafeAuthRefresh(); ok {
+			slog.Info("🎉 紧急静默换票成功！正在重新验证登录状态...")
+			isLogin, _ = client.CheckLogin()
+		} else {
+			slog.Warn("紧急静默换票失败", "error", refErr)
+		}
+	}
+
+	if !isLogin {
+		if !isInteractive() {
+			slog.Error("登录凭证已失效且无法自动续签，当前处于后台定时任务环境，无法唤起扫码界面！任务终止。")
+			notify.SendNotification("斗鱼荧光棒登录已失效", "定时任务登录已失效且长效凭据已过期，请在终端手动运行 ./douyu-glowsticks 重新扫码！")
+			os.Exit(1)
+		}
+
 		slog.Warn("未登录或 Cookie 已失效，准备唤起浏览器进行可视化扫码登录...")
 		newCookies, err := client.InteractiveLogin()
 		if err != nil || len(newCookies) == 0 {
@@ -88,32 +133,33 @@ func main() {
 		}
 	}
 
-	// 1. 获取每日荧光棒，并捕获刷新的 Cookie
+	// 1. 获取每日荧光棒
 	newCookies, err := client.ClaimGifts()
 	if err != nil {
 		slog.Error("获取每日荧光棒失败", "error", err)
 	} else if len(newCookies) > 0 {
-		// 新增：Cookie 隔离防污染过滤墙
 		var safeCookies []config.Cookie
 		for _, c := range newCookies {
-			// 扩大拦截范围：所有斗鱼业务和鉴权相关的 Cookie 都不允许被无头浏览器污染
-			if strings.HasPrefix(c.Name, "acf_") || strings.HasPrefix(c.Name, "dy_") {
-				slog.Debug("防污染拦截：丢弃无头浏览器返回的业务/核心 Cookie", "name", c.Name)
+			if c.Value == "" || c.Value == "0" || c.Value == "null" {
 				continue
 			}
 			safeCookies = append(safeCookies, c)
 		}
 
+		isRefreshed, detail := douyu.IsAuthRefreshed(cfg.Cookies, safeCookies)
 		mergedCookies, changed := douyu.MergeRawCookies(cfg.Cookies, safeCookies)
 		if changed {
-			slog.Info("检测到 Cookie 发生了实质性刷新，正在持久化到本地...")
 			cfg.Cookies = mergedCookies
 			if err := cfg.Save("config.json"); err != nil {
 				slog.Error("保存新 Cookie 失败", "error", err)
 			} else {
-				slog.Info("新 Cookie 已成功保存，实现自动续命！")
-				client.UpdateCookies(mergedCookies) // 让后续请求也用新Cookie
+				client.UpdateCookies(mergedCookies)
 			}
+		}
+		if isRefreshed {
+			slog.Info("★ 检测到核心鉴权 Token 真实续签成功！", "detail", detail)
+		} else {
+			slog.Info("获取每日荧光棒完成（核心鉴权凭证无变更）")
 		}
 	}
 
@@ -195,4 +241,13 @@ func waitForNetwork() bool {
 		}
 	}
 	return false
+}
+
+// isInteractive 检测当前进程是否处于可交互的终端环境（非后台定时任务）
+func isInteractive() bool {
+	fileInfo, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fileInfo.Mode() & os.ModeCharDevice) != 0
 }

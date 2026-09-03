@@ -90,7 +90,7 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	// 注入 Cookie
 	if cookieHeader := cookiesToHeader(c.cookies, host, path); cookieHeader != "" {
 		req.Header.Set("Cookie", cookieHeader)
-	} else {
+	} else if req.Header.Get("Cookie") == "" {
 		req.Header.Del("Cookie")
 	}
 

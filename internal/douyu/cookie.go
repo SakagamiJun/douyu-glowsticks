@@ -1,6 +1,9 @@
 package douyu
 
 import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -90,22 +93,34 @@ func httpCookieToConfig(hc *http.Cookie, fallbackDomain string) config.Cookie {
 	if domain == "" {
 		domain = fallbackDomain
 	}
+	var expires int64
+	if !hc.Expires.IsZero() {
+		expires = hc.Expires.Unix()
+	} else if hc.MaxAge > 0 {
+		expires = time.Now().Add(time.Duration(hc.MaxAge) * time.Second).Unix()
+	}
 	return normalizeCookie(config.Cookie{
-		Name:   hc.Name,
-		Value:  hc.Value,
-		Domain: domain,
-		Path:   hc.Path,
+		Name:    hc.Name,
+		Value:   hc.Value,
+		Domain:  domain,
+		Path:    hc.Path,
+		Expires: expires,
 	})
 }
 
 func networkCookiesToConfig(cookies []*network.Cookie) []config.Cookie {
 	var out []config.Cookie
 	for _, c := range cookies {
+		var expires int64
+		if c.Expires > 0 {
+			expires = int64(c.Expires)
+		}
 		out = append(out, normalizeCookie(config.Cookie{
-			Name:   c.Name,
-			Value:  c.Value,
-			Domain: c.Domain,
-			Path:   c.Path,
+			Name:    c.Name,
+			Value:   c.Value,
+			Domain:  c.Domain,
+			Path:    c.Path,
+			Expires: expires,
 		}))
 	}
 	return out
@@ -253,4 +268,92 @@ func cookiesEqual(a []config.Cookie, b []config.Cookie) bool {
 		}
 	}
 	return true
+}
+
+// JWTPayload 表示斗鱼 JWT Token 中的关键数据
+type JWTPayload struct {
+	UID   int64    `json:"uid"`
+	Ct    int      `json:"ct"`
+	Sub   string   `json:"sub"`
+	Aud   []string `json:"aud"`
+	Biz   int      `json:"biz"`
+	LtkID int64    `json:"ltkid"`
+	Stk   string   `json:"stk"`
+	Exp   int64    `json:"exp"`
+	Iat   int64    `json:"iat"`
+	Key   string   `json:"key"`
+}
+
+// ParseJWTPayload 解析 JWT 格式的 Cookie（如 acf_jwt_token）
+func ParseJWTPayload(tokenStr string) (*JWTPayload, error) {
+	parts := strings.Split(tokenStr, ".")
+	if len(parts) < 2 {
+		return nil, fmt.Errorf("jwt format invalid, parts count: %d", len(parts))
+	}
+	payloadB64 := parts[1]
+	padded := payloadB64 + strings.Repeat("=", (4-len(payloadB64)%4)%4)
+	data, err := base64.URLEncoding.DecodeString(padded)
+	if err != nil {
+		data, err = base64.RawURLEncoding.DecodeString(payloadB64)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode b64: %w", err)
+		}
+	}
+	var payload JWTPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal payload json: %w", err)
+	}
+	return &payload, nil
+}
+
+// GetTokenTTL 从 Cookies 中提取 acf_jwt_token 并计算剩余生存时间和过期时间
+func GetTokenTTL(cookies []config.Cookie) (time.Duration, time.Time, error) {
+	for _, c := range cookies {
+		if c.Name == "acf_jwt_token" {
+			payload, err := ParseJWTPayload(c.Value)
+			if err != nil {
+				return 0, time.Time{}, err
+			}
+			expTime := time.Unix(payload.Exp, 0)
+			return time.Until(expTime), expTime, nil
+		}
+	}
+	return 0, time.Time{}, fmt.Errorf("未找到 acf_jwt_token")
+}
+
+// IsAuthRefreshed 严格判断核心鉴权 Token 是否发生了真正的后移续期，绝不将统计打点或临时 Cookie 的变动视为续命
+func IsAuthRefreshed(oldCookies, newCookies []config.Cookie) (bool, string) {
+	var oldExp, newExp int64
+	var oldAuth, newAuth string
+
+	for _, c := range oldCookies {
+		if c.Name == "acf_jwt_token" {
+			if p, err := ParseJWTPayload(c.Value); err == nil {
+				oldExp = p.Exp
+			}
+		} else if c.Name == "acf_auth" {
+			oldAuth = c.Value
+		}
+	}
+
+	for _, c := range newCookies {
+		if c.Name == "acf_jwt_token" {
+			if p, err := ParseJWTPayload(c.Value); err == nil {
+				newExp = p.Exp
+			}
+		} else if c.Name == "acf_auth" {
+			newAuth = c.Value
+		}
+	}
+
+	if oldExp > 0 && newExp > oldExp {
+		extended := time.Duration(newExp-oldExp) * time.Second
+		return true, fmt.Sprintf("acf_jwt_token 过期时间已后移 %v (新过期时刻: %s)", extended, time.Unix(newExp, 0).Format("2006-01-02 15:04:05"))
+	}
+
+	if oldAuth != "" && newAuth != "" && oldAuth != newAuth {
+		return true, "acf_auth 核心身份凭证已更新"
+	}
+
+	return false, ""
 }

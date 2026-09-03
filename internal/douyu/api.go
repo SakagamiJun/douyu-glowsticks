@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +18,9 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	http "github.com/bogdanfinn/fhttp"
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/storage"
 	"github.com/chromedp/chromedp"
 )
 
@@ -62,13 +66,92 @@ func (c *Client) CheckLogin() (bool, error) {
 	return false, nil
 }
 
+// SafeAuthRefresh 使用 passport.douyu.com 域下的 LTP0（180天长效凭据）与 dy_did，
+// 主动向斗鱼官方 SSO 换票接口 safeAuth 申请重新签发全新的核心鉴权凭据 (acf_auth, acf_stk, acf_uid 等)。
+func (c *Client) SafeAuthRefresh() (bool, error) {
+	var ltp0, did string
+	for _, ck := range c.cookies {
+		if strings.EqualFold(ck.Name, "LTP0") {
+			ltp0 = ck.Value
+		}
+		if ck.Name == "dy_did" || ck.Name == "acf_did" {
+			if did == "" || ck.Name == "dy_did" {
+				did = ck.Value
+			}
+		}
+	}
+
+	if ltp0 == "" {
+		return false, fmt.Errorf("未在配置中找到 LTP0 长效凭证（可在 passport.douyu.com 提取，有效期180天）")
+	}
+	if did == "" {
+		return false, fmt.Errorf("未在配置中找到设备标识 dy_did")
+	}
+
+	nowMs := time.Now().UnixMilli()
+	reqURL := fmt.Sprintf("https://passport.douyu.com/lapi/passport/iframe/safeAuth?client_id=1&did=%s&t=%d&_=%d&callback=axiosJsonpCallback",
+		url.QueryEscape(did), nowMs, nowMs)
+
+	req, err := http.NewRequest("GET", reqURL, nil)
+	if err != nil {
+		return false, fmt.Errorf("构建 safeAuth 请求失败: %w", err)
+	}
+
+	req.Header.Set("Referer", "https://www.douyu.com/")
+	req.Header.Set("Origin", "https://www.douyu.com")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Cookie", fmt.Sprintf("dy_did=%s; LTP0=%s", did, ltp0))
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("safeAuth 网络通信失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return false, fmt.Errorf("读取 safeAuth 响应体失败: %w", err)
+	}
+	bodyStr := string(body)
+
+	if !strings.Contains(bodyStr, `"error":0`) {
+		return false, fmt.Errorf("safeAuth 换票失败，返回内容: %s", bodyStr)
+	}
+
+	respCookies := resp.Cookies()
+	if len(respCookies) == 0 {
+		return false, fmt.Errorf("safeAuth 虽返回成功但响应头中未下发任何 Set-Cookie")
+	}
+
+	// 注意：c.Do() 的响应拦截器已自动完成 Cookie 合并与回调，
+	// 此处仅需确认下发的凭据中包含核心字段即可。
+	hasCoreAuth := false
+	for _, rc := range respCookies {
+		if rc.Name == "acf_uid" || rc.Name == "acf_auth" || rc.Name == "acf_stk" {
+			hasCoreAuth = true
+			break
+		}
+	}
+	if !hasCoreAuth {
+		return false, fmt.Errorf("safeAuth 响应的 Set-Cookie 中未包含核心鉴权字段 (acf_uid/acf_auth/acf_stk)")
+	}
+
+	slog.Info("★ 通过 LTP0 成功完成 safeAuth 静默换票！已换取全新业务凭证。")
+	return true, nil
+}
+
 // InteractiveLogin opens a visible browser and captures cookies after login.
 func (c *Client) InteractiveLogin() ([]config.Cookie, error) {
 	slog.Info("启动可视化浏览器，请在弹出的窗口中扫码或输入密码登录斗鱼...")
+
+	profileDir, _ := filepath.Abs(filepath.Join("data", "chrome_profile"))
+	_ = os.MkdirAll(profileDir, 0755)
+
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.Flag("headless", false),
 		chromedp.Flag("disable-gpu", true),
 		chromedp.UserAgent(browserUserAgent),
+		chromedp.UserDataDir(profileDir),
 	)
 
 	allocCtx, cancel := chromedp.NewExecAllocator(context.Background(), opts...)
@@ -83,9 +166,6 @@ func (c *Client) InteractiveLogin() ([]config.Cookie, error) {
 	var newCookies []*network.Cookie
 
 	err := chromedp.Run(ctx,
-		chromedp.ActionFunc(func(ctx context.Context) error {
-			return network.ClearBrowserCookies().Do(ctx)
-		}),
 		chromedp.Navigate("https://passport.douyu.com/index/login"),
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			slog.Info("【注意】请在弹出的浏览器窗口中手动完成登录。")
@@ -104,7 +184,13 @@ func (c *Client) InteractiveLogin() ([]config.Cookie, error) {
 					return err
 				}
 				if hasLoginCookie(newCookies) {
-					slog.Info("检测到登录 Cookie，开始保存浏览器 Cookie。")
+					slog.Info("检测到登录 Cookie，等待页面完成重定向与 SSO 握手...")
+					time.Sleep(5 * time.Second)
+					newCookies, err = storage.GetCookies().Do(ctx)
+					if err != nil {
+						return err
+					}
+					slog.Info("登录凭证捕获完成（包含全域及 passport 凭证），准备持久化。")
 					return nil
 				}
 
@@ -112,12 +198,15 @@ func (c *Client) InteractiveLogin() ([]config.Cookie, error) {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-enterPressed:
-					newCookies, err = network.GetCookies().Do(ctx)
+					newCookies, err = storage.GetCookies().Do(ctx)
 					if err != nil {
 						return err
 					}
 					if hasLoginCookie(newCookies) {
-						return nil
+						slog.Info("用户确认登录，等待凭证就绪...")
+						time.Sleep(3 * time.Second)
+						newCookies, err = storage.GetCookies().Do(ctx)
+						return err
 					}
 					return fmt.Errorf("未检测到登录 Cookie acf_uid，请确认已完成登录")
 				case <-ticker.C:
@@ -133,9 +222,9 @@ func (c *Client) InteractiveLogin() ([]config.Cookie, error) {
 	return networkCookiesToConfig(newCookies), nil
 }
 
-// ClaimGifts 模拟浏览器访问获取每日荧光棒，并提取最新的 Cookie 实现续命
+// ClaimGifts 模拟浏览器访问获取每日荧光棒
 func (c *Client) ClaimGifts() ([]config.Cookie, error) {
-	slog.Info("------正在获取荧光棒并尝试刷新Cookie------")
+	slog.Info("------正在获取每日荧光棒------")
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.UserAgent(browserUserAgent),
 		chromedp.Flag("headless", true),
@@ -164,7 +253,17 @@ func (c *Client) ClaimGifts() ([]config.Cookie, error) {
 				if path == "" {
 					path = "/"
 				}
-				if err := network.SetCookie(cookie.Name, cookie.Value).WithDomain(domain).WithPath(path).Do(ctx); err != nil {
+				cmd := network.SetCookie(cookie.Name, cookie.Value).WithDomain(domain).WithPath(path)
+				// 设置 Expires，防止 Cookie 变成 Session Cookie 导致服务端下发短命刷新令牌
+				if cookie.Expires > 0 {
+					expiry := cdp.TimeSinceEpoch(time.Unix(cookie.Expires, 0))
+					cmd = cmd.WithExpires(&expiry)
+				} else {
+					// 没有过期时间的 Cookie，给一个 7 天的默认过期时间
+					expiry := cdp.TimeSinceEpoch(time.Now().Add(7 * 24 * time.Hour))
+					cmd = cmd.WithExpires(&expiry)
+				}
+				if err := cmd.Do(ctx); err != nil {
 					return fmt.Errorf("设置浏览器 Cookie %s 失败: %w", cookie.Name, err)
 				}
 			}
@@ -237,8 +336,37 @@ func (c *Client) GetOwnedGifts() int {
 	return 0
 }
 
-// GetRoomList 获取粉丝勋章房间列表
+// GetRoomList 获取粉丝勋章房间列表（带重试）
 func (c *Client) GetRoomList() ([]Room, error) {
+	const maxRetries = 3
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		rooms, err := c.getRoomListOnce()
+		if err != nil {
+			slog.Warn("获取粉丝勋章房间列表失败", "attempt", attempt, "maxRetries", maxRetries, "error", err)
+			if attempt < maxRetries {
+				slog.Info("等待 10 秒后重试...")
+				time.Sleep(10 * time.Second)
+			}
+			continue
+		}
+		if len(rooms) > 0 {
+			return rooms, nil
+		}
+		// rooms 为空但无报错，可能是页面加载异常（反爬/限流），重试
+		slog.Warn("粉丝勋章房间列表为空，疑似页面异常", "attempt", attempt, "maxRetries", maxRetries)
+		if attempt < maxRetries {
+			slog.Info("等待 10 秒后重试...")
+			time.Sleep(10 * time.Second)
+		}
+	}
+
+	// 所有重试都失败，返回空列表（不报 error，由调用方决定是否是致命的）
+	return nil, nil
+}
+
+// getRoomListOnce 单次获取粉丝勋章房间列表
+func (c *Client) getRoomListOnce() ([]Room, error) {
 	req, err := http.NewRequest("GET", "https://www.douyu.com/member/cp/getFansBadgeList", nil)
 	if err != nil {
 		return nil, fmt.Errorf("创建粉丝勋章请求失败: %w", err)
@@ -246,6 +374,12 @@ func (c *Client) GetRoomList() ([]Room, error) {
 
 	// 强化 Referer 伪装，避免触发 member 域的跨域拦截
 	req.Header.Set("Referer", "https://www.douyu.com/member/cp")
+	// 关键修复：该接口返回 HTML，显式声明 Accept 避免被 Do() 默认注入 application/json
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	// 伪装为正常浏览器导航请求
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 
 	resp, err := c.Do(req)
 	if err != nil {
@@ -253,7 +387,17 @@ func (c *Client) GetRoomList() ([]Room, error) {
 	}
 	defer resp.Body.Close()
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	// 检查 HTTP 状态码
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("粉丝勋章页面返回非 200 状态码: %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("读取粉丝勋章页面失败: %w", err)
+	}
+
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(body)))
 	if err != nil {
 		return nil, fmt.Errorf("解析 HTML 失败: %w", err)
 	}
@@ -291,6 +435,21 @@ func (c *Client) GetRoomList() ([]Room, error) {
 			ExpNeed:    expNeed,
 		})
 	})
+
+	// 诊断日志：当解析出 0 个房间时，输出响应详情帮助定位问题
+	if len(rooms) == 0 {
+		contentType := resp.Header.Get("Content-Type")
+		bodySnippet := string(body)
+		if len(bodySnippet) > 500 {
+			bodySnippet = bodySnippet[:500] + "... [truncated]"
+		}
+		slog.Warn("解析粉丝勋章 HTML 得到 0 个房间",
+			"status", resp.StatusCode,
+			"content-type", contentType,
+			"body_length", len(body),
+			"body_snippet", bodySnippet,
+		)
+	}
 
 	return rooms, nil
 }

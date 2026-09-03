@@ -4,3 +4,6 @@ douyu-gift
 stderr.log
 stdout.log
 douyu-glowsticks
+/probe
+data/
+docs/

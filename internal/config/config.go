@@ -10,10 +10,11 @@ import (
 
 // Cookie stores one structured browser cookie entry.
 type Cookie struct {
-	Name   string `json:"name"`
-	Value  string `json:"value"`
-	Domain string `json:"domain"`
-	Path   string `json:"path"`
+	Name    string `json:"name"`
+	Value   string `json:"value"`
+	Domain  string `json:"domain"`
+	Path    string `json:"path"`
+	Expires int64  `json:"expires,omitempty"` // Unix timestamp in seconds; 0 or omitted means session cookie
 }
 
 // Config stores the local runtime configuration.
@@ -21,6 +22,7 @@ type Config struct {
 	Cookie  string   `json:"cookie,omitempty"`
 	Cookies []Cookie `json:"cookies"`
 	PushKey string   `json:"push_key"`
+	LTP0    string   `json:"ltp0,omitempty"` // 180天长效凭证，可从 passport.douyu.com 提取
 }
 
 // Load reads configuration from path and migrates legacy Cookie strings.
@@ -44,6 +46,31 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := json.Unmarshal(file, &cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+
+	// 支持从环境变量 DOUYU_LTP0 注入
+	if envLTP0 := os.Getenv("DOUYU_LTP0"); envLTP0 != "" && cfg.LTP0 == "" {
+		cfg.LTP0 = envLTP0
+	}
+
+	// 若配置了 LTP0，自动确保其存在于 Cookies 列表中
+	if cfg.LTP0 != "" {
+		hasLTP0 := false
+		for _, c := range cfg.Cookies {
+			if strings.EqualFold(c.Name, "LTP0") {
+				hasLTP0 = true
+				break
+			}
+		}
+		if !hasLTP0 {
+			cfg.Cookies = append(cfg.Cookies, Cookie{
+				Name:    "LTP0",
+				Value:   cfg.LTP0,
+				Domain:  "passport.douyu.com",
+				Path:    "/",
+				Expires: 0,
+			})
+		}
 	}
 
 	// 兼容旧版本的单字符串 Cookie 配置
