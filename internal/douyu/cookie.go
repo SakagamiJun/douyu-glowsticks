@@ -306,19 +306,35 @@ func ParseJWTPayload(tokenStr string) (*JWTPayload, error) {
 	return &payload, nil
 }
 
-// GetTokenTTL 从 Cookies 中提取 acf_jwt_token 并计算剩余生存时间和过期时间
-func GetTokenTTL(cookies []config.Cookie) (time.Duration, time.Time, error) {
-	for _, c := range cookies {
+// findMainJWTToken 寻找并返回主站核心业务的 acf_jwt_token（优先 www.douyu.com 或主站域，排除 msg.douyu.com 等非业务子域）
+func findMainJWTToken(cookies []config.Cookie) *config.Cookie {
+	var target *config.Cookie
+	for i, c := range cookies {
 		if c.Name == "acf_jwt_token" {
-			payload, err := ParseJWTPayload(c.Value)
-			if err != nil {
-				return 0, time.Time{}, err
+			dom := normalizeDomain(c.Domain)
+			if dom == "www.douyu.com" {
+				return &cookies[i]
 			}
-			expTime := time.Unix(payload.Exp, 0)
-			return time.Until(expTime), expTime, nil
+			if dom != "msg.douyu.com" && (target == nil || target.Domain == "msg.douyu.com") {
+				target = &cookies[i]
+			}
 		}
 	}
-	return 0, time.Time{}, fmt.Errorf("未找到 acf_jwt_token")
+	return target
+}
+
+// GetTokenTTL 从 Cookies 中提取核心业务 acf_jwt_token 并计算剩余生存时间和过期时间
+func GetTokenTTL(cookies []config.Cookie) (time.Duration, time.Time, error) {
+	target := findMainJWTToken(cookies)
+	if target == nil {
+		return 0, time.Time{}, fmt.Errorf("未找到核心业务 acf_jwt_token")
+	}
+	payload, err := ParseJWTPayload(target.Value)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	expTime := time.Unix(payload.Exp, 0)
+	return time.Until(expTime), expTime, nil
 }
 
 // IsAuthRefreshed 严格判断核心鉴权 Token 是否发生了真正的后移续期，绝不将统计打点或临时 Cookie 的变动视为续命
@@ -326,22 +342,24 @@ func IsAuthRefreshed(oldCookies, newCookies []config.Cookie) (bool, string) {
 	var oldExp, newExp int64
 	var oldAuth, newAuth string
 
-	for _, c := range oldCookies {
-		if c.Name == "acf_jwt_token" {
-			if p, err := ParseJWTPayload(c.Value); err == nil {
-				oldExp = p.Exp
-			}
-		} else if c.Name == "acf_auth" {
-			oldAuth = c.Value
+	if oldToken := findMainJWTToken(oldCookies); oldToken != nil {
+		if p, err := ParseJWTPayload(oldToken.Value); err == nil {
+			oldExp = p.Exp
+		}
+	}
+	if newToken := findMainJWTToken(newCookies); newToken != nil {
+		if p, err := ParseJWTPayload(newToken.Value); err == nil {
+			newExp = p.Exp
 		}
 	}
 
+	for _, c := range oldCookies {
+		if c.Name == "acf_auth" && (oldAuth == "" || normalizeDomain(c.Domain) == "www.douyu.com") {
+			oldAuth = c.Value
+		}
+	}
 	for _, c := range newCookies {
-		if c.Name == "acf_jwt_token" {
-			if p, err := ParseJWTPayload(c.Value); err == nil {
-				newExp = p.Exp
-			}
-		} else if c.Name == "acf_auth" {
+		if c.Name == "acf_auth" && (newAuth == "" || normalizeDomain(c.Domain) == "www.douyu.com") {
 			newAuth = c.Value
 		}
 	}

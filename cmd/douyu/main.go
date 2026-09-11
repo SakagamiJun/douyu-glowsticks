@@ -53,9 +53,9 @@ func main() {
 	if err == nil {
 		hours := ttl.Hours()
 		slog.Info("当前登录凭证生命周期", "remaining_hours", fmt.Sprintf("%.1f小时", hours), "expire_at", expireAt.Format("2006-01-02 15:04:05"))
-		// 若剩余寿命 < 24 小时，主动通过 LTP0 通道发起静默换票
-		if hours < 24 {
-			slog.Info("登录凭证即将于 24 小时内到期或已到期，尝试通过 LTP0 safeAuth 通道静默换票...")
+		// 若剩余寿命 < 48 小时，主动通过 LTP0 通道发起静默换票
+		if hours < 48 {
+			slog.Info("登录凭证即将于 48 小时内到期或已到期，尝试通过 LTP0 safeAuth 通道静默换票...")
 			needsRefresh = true
 		}
 	} else {
@@ -133,40 +133,64 @@ func main() {
 		}
 	}
 
-	// 1. 获取每日荧光棒
-	newCookies, err := client.ClaimGifts()
-	if err != nil {
-		slog.Error("获取每日荧光棒失败", "error", err)
-	} else if len(newCookies) > 0 {
-		var safeCookies []config.Cookie
-		for _, c := range newCookies {
-			if c.Value == "" || c.Value == "0" || c.Value == "null" {
-				continue
+	// 1. 获取每日荧光棒与检查背包（支持未获取到时等待 60 秒重试，最多重试 2 次，重试时重新走换票与获取全流程）
+	var own int
+	maxGiftRetries := 2
+	for attempt := 0; attempt <= maxGiftRetries; attempt++ {
+		if attempt > 0 {
+			slog.Warn("背包中未检测到荧光棒，等待 60 秒后重新走全流程重试...", "retry", attempt, "maxRetries", maxGiftRetries)
+			time.Sleep(60 * time.Second)
+
+			// 重新走一遍流程：重新执行 safeAuth 静默换票与登录检查
+			slog.Info("正在重新执行 safeAuth 静默换票与登录检查流程...")
+			if ok, refErr := client.SafeAuthRefresh(); ok {
+				slog.Info("🎉 重试流程中 safeAuth 静默换票成功！")
+			} else {
+				slog.Warn("重试流程中 safeAuth 静默换票未成功", "error", refErr)
 			}
-			safeCookies = append(safeCookies, c)
+			if isLogin, checkErr := client.CheckLogin(); !isLogin || checkErr != nil {
+				slog.Warn("重试流程中登录状态检查异常", "isLogin", isLogin, "error", checkErr)
+			}
 		}
 
-		isRefreshed, detail := douyu.IsAuthRefreshed(cfg.Cookies, safeCookies)
-		mergedCookies, changed := douyu.MergeRawCookies(cfg.Cookies, safeCookies)
-		if changed {
-			cfg.Cookies = mergedCookies
-			if err := cfg.Save("config.json"); err != nil {
-				slog.Error("保存新 Cookie 失败", "error", err)
+		newCookies, err := client.ClaimGifts()
+		if err != nil {
+			slog.Error("获取每日荧光棒失败", "error", err)
+		} else if len(newCookies) > 0 {
+			var safeCookies []config.Cookie
+			for _, c := range newCookies {
+				if c.Value == "" || c.Value == "0" || c.Value == "null" {
+					continue
+				}
+				safeCookies = append(safeCookies, c)
+			}
+
+			isRefreshed, detail := douyu.IsAuthRefreshed(cfg.Cookies, safeCookies)
+			mergedCookies, changed := douyu.MergeRawCookies(cfg.Cookies, safeCookies)
+			if changed {
+				cfg.Cookies = mergedCookies
+				if err := cfg.Save("config.json"); err != nil {
+					slog.Error("保存新 Cookie 失败", "error", err)
+				} else {
+					client.UpdateCookies(mergedCookies)
+				}
+			}
+			if isRefreshed {
+				slog.Info("★ 检测到核心鉴权 Token 真实续签成功！", "detail", detail)
 			} else {
-				client.UpdateCookies(mergedCookies)
+				slog.Info("获取每日荧光棒完成（核心鉴权凭证无变更）")
 			}
 		}
-		if isRefreshed {
-			slog.Info("★ 检测到核心鉴权 Token 真实续签成功！", "detail", detail)
-		} else {
-			slog.Info("获取每日荧光棒完成（核心鉴权凭证无变更）")
+
+		// 2. 检查背包
+		own = client.GetOwnedGifts()
+		if own > 0 {
+			break
 		}
 	}
 
-	// 2. 检查背包
-	own := client.GetOwnedGifts()
 	if own == 0 {
-		slog.Warn("背包中没有荧光棒,无法执行赠送,任务即将结束")
+		slog.Warn("重试结束，背包中仍没有荧光棒，无法执行赠送，任务即将结束")
 		return
 	}
 

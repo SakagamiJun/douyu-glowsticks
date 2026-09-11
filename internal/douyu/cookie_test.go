@@ -139,3 +139,23 @@ func TestIsAuthRefreshedOnlyWhenAuthExpExtends(t *testing.T) {
 		t.Fatalf("IsAuthRefreshed() detail = %q, want detail containing '已后移'", detail)
 	}
 }
+
+func TestGetTokenTTLPrefersMainDomainOverMsgSubdomain(t *testing.T) {
+	// msgToken (exp = 1000)
+	msgToken := "eyJhbGciOiJtZDUifQ.eyJleHAiOjEwMDAsImlhdCI6OTAwfQ.sig"
+	// wwwToken (exp = 2000)
+	wwwToken := "eyJhbGciOiJtZDUifQ.eyJleHAiOjIwMDAsImlhdCI6OTAwfQ.sig"
+
+	cookies := []config.Cookie{
+		{Name: "acf_jwt_token", Value: msgToken, Domain: "msg.douyu.com"},
+		{Name: "acf_jwt_token", Value: wwwToken, Domain: "www.douyu.com"},
+	}
+
+	_, expireAt, err := GetTokenTTL(cookies)
+	if err != nil {
+		t.Fatalf("GetTokenTTL() err = %v, want nil", err)
+	}
+	if expireAt.Unix() != 2000 {
+		t.Fatalf("GetTokenTTL() expireAt = %v (unix %d), want 2000 (www.douyu.com token)", expireAt, expireAt.Unix())
+	}
+}
